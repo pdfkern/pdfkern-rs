@@ -1,0 +1,39 @@
+%PDF-1.4
+1 0 obj
+<</Type/Catalog/Pages 2 0 R>>
+endobj
+2 0 obj
+<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 300 300]/Resources<<>>>>
+endobj
+3 0 obj
+<</Type/Page/Contents 4 0 R/Resources<</Properties<</A 5 0 R/B#20b 6 0 R>>>>/UserUnit 2>>
+endobj
+4 0 obj
+<</Length 26>>
+stream
+1 0 0 rg 100 50 40 20 re f
+endstream
+endobj
+5 0 obj
+<</A(a\(b\)\n\101\7\061\377\060 (nested) \
+xone
+twothree)/B<48 65 6C6>/C true/D null/E[1 -2 3.50 .5 /N#41me]/F 4 0 R/G 3 0 R>>
+endobj
+6 0 obj
+[5 0 R 6 0 R 99 0 R % a comment
+/x]
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000054 00000 n 
+0000000141 00000 n 
+0000000246 00000 n 
+0000000320 00000 n 
+0000000464 00000 n 
+trailer
+<</Size 7/Root 1 0 R>>
+startxref
+515
+%%EOF

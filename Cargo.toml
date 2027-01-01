@@ -1,0 +1,46 @@
+[package]
+name = "pdfkern"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88" # sha2 needs it, and the code uses let chains
+description = "Make PDF files: text in any TrueType font, tables, images, drawings, and pages of existing PDF files, with encryption"
+license = "MIT"
+repository = "https://github.com/pdfkern/pdfkern-rs"
+keywords = ["pdf", "fpdf", "gofpdf", "report", "table"]
+categories = ["text-processing", "graphics"]
+# The tests cannot run without the documents, and these are large.
+exclude = ["/tests/", "/.github/"]
+
+[dependencies]
+aes = "0.9"
+# zlib-rs refuses damaged data that the standard backend takes, and it is faster.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+getrandom = "0.4"
+gif = { version = "0.14", default-features = false, features = ["std"] }
+md-5 = "0.11"
+png = "0.18"
+sha2 = "0.11"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+
+[dev-dependencies]
+peak_alloc = "0.3"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+indexing_slicing = "warn"
+# The methods have the arguments of FPDF.
+too_many_arguments = "allow"
+
+# The tests draw much and check the time.
+[profile.test]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
