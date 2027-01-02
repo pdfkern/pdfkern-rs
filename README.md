@@ -50,6 +50,37 @@ pdf.set_protection(Protection { owner_password: secret, permissions: Permission:
 
 `Source::open` reads a PDF from memory. The result is cheap to clone and can be shared by many documents and threads.
 
+## Read an existing PDF
+
+```rust,no_run
+# use pdfkern::Source;
+# fn main() -> Result<(), pdfkern::Error> {
+let source = Source::open_with_password(std::fs::read("report.pdf")?, "secret")?;
+println!("{:?} {:?}", source.info("Title")?, source.page_box(1, "media")?);
+let operators = source.page_content(1)?;
+for image in source.page_images(1)? {
+    println!("{} {}x{} {} bytes", image.name, image.width, image.height, image.data()?.len());
+}
+# Ok(())
+# }
+```
+
+An encrypted file opens with one of its two passwords, or with "" when everybody may read it. The kind of the error is
+`WrongPassword` for another one. `permissions` tells what the author allows; the library does not enforce it.
+
+## SVG
+
+The feature `svg` (`cargo add pdfkern --features svg`) needs Rust 1.89. `Template::from_svg` makes a template that every
+document can draw with `use_template`. Shapes, gradients, clippings and texts stay sharp in any size. PDF has no filters,
+so what has a blur, a mask or a pattern becomes a picture. Texts need their fonts and become outlines. An unknown element
+is left out without an error. Use it only for SVG that you trust: a file that is made to do harm can take very long or end
+the program.
+
+## Many documents
+
+`Font::from_bytes` and `Image::from_bytes` read a file once, for `add_font` and `add_image` of many documents, also in
+several threads.
+
 ## Tables
 
 ```rust
@@ -107,7 +138,8 @@ pdf.add_page();
 | Templates | a drawing that is stored once and used many times |
 | Pages | headers, footers, automatic page breaks, links, bookmarks, layers, page boxes for the print, going back to a page |
 | Files | attachments, for the document or a place on a page |
-| Existing PDFs | draws their pages, turned and cropped as a viewer shows them |
+| Existing PDFs | draws their pages, turned and cropped as a viewer shows them; opens encrypted ones with a password; reads page boxes, contents, images and document information |
+| SVG | as vectors, with the feature `svg` |
 | Protection | AES-256, or 40-bit RC4 to match old files |
 
 A damaged font, image or PDF is an error, not a panic. Files that unpack to very much data, or whose parts
@@ -115,15 +147,18 @@ repeat or overlap too much, are refused.
 
 ## What it does not do
 
-HTML, SVG, forms, signatures and PDF/A. The standard fonts have no kerning. It does not shape Indic scripts, has no
-colour emoji, and takes no fonts with PostScript outlines (most `.otf` files). Arabic needs a font with the presentation
-forms of Unicode, such as Noto Sans Arabic. A Thai line can end inside a word. An Arabic word that is longer than its
-line can stick out a little. Table cells hold text, not images or other tables. It cannot import encrypted or damaged
-files, or a page with several content streams that are packed with LZW. Layers of an imported page are all shown. A PNG
-that is interlaced, has one transparent colour, or has alpha with 16 bits is unpacked as a whole: one of 10,000 x 10,000
-pixels with 16 bits and alpha takes about 800 MB of memory.
+HTML, forms, signatures and PDF/A. The standard fonts have no kerning. It does not shape Indic scripts, has no colour
+emoji, and takes no fonts with PostScript outlines (most `.otf` files). Arabic needs a font with the presentation forms
+of Unicode, such as Noto Sans Arabic. A Thai line can end inside a word. An Arabic word that is longer than its line can
+stick out a little. Table cells hold text, not images or other tables. It cannot import damaged files, or a page with
+several content streams that are packed with LZW. Layers of an imported page are all shown. A PNG that is interlaced,
+has one transparent colour, or has alpha with 16 bits is unpacked as a whole: one of 10,000 x 10,000 pixels with 16 bits
+and alpha takes about 800 MB of memory.
 
 ## What is different from pdfkern-go
+
+pdfkern-go cannot open encrypted files or read more of a PDF than its pages, has no SVG, `Font` and `Image`, and neither
+`shrink_font_to_fit` nor `hide_missing_characters`.
 
 The names are in snake_case, and functions such as the one of `set_header_func` get the document as their argument.
 Colours are a `Color`, points are tuples, and `transform` takes an array of six numbers.

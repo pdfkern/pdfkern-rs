@@ -3,6 +3,7 @@ use std::fmt;
 use std::io::Write;
 use std::ops::Range;
 
+use crate::crypt::Method;
 use crate::lexer::is_delimiter;
 
 /// A value of a PDF file.
@@ -26,9 +27,17 @@ pub(crate) enum Value {
     /// A reference to an object of a source. It is never written.
     SrcRef(i64),
     /// A stream of a source: its data is a part of the file, still packed. It is never written.
-    Stream(Dict, Range<usize>),
+    Stream(Dict, Packed),
     /// A word that is no value: obj, stream, xref, ... It is never written.
     Keyword(Vec<u8>),
+}
+
+/// The packed data of a stream of a source, as it is in the file.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Packed {
+    pub range: Range<usize>,
+    /// The number and the generation of the object and how the data is encrypted, when it is.
+    pub sealed: Option<(i64, i64, Method)>,
 }
 
 /// The entries in the order of writing.

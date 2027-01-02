@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300" viewBox="0 0 400 300">
+<defs>
+<linearGradient id="lin" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="red"/><stop offset="0.3" stop-color="yellow"/><stop offset="0.3" stop-color="blue"/><stop offset="1" stop-color="lime"/></linearGradient>
+<radialGradient id="rad" cx="0.5" cy="0.5" r="0.5" fx="0.3" fy="0.3"><stop offset="0.1" stop-color="white"/><stop offset="1" stop-color="purple"/></radialGradient>
+<linearGradient id="clear"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="red" stop-opacity="0"/></linearGradient>
+<clipPath id="one"><circle cx="40" cy="0" r="30" transform="translate(0 40)"/></clipPath>
+<clipPath id="two"><rect x="100" y="10" width="40" height="40"/><circle cx="140" cy="50" r="25"/></clipPath>
+<clipPath id="three" clip-path="url(#two)"><rect x="110" y="0" width="40" height="100"/></clipPath>
+<filter id="blur"><feGaussianBlur stdDeviation="3"/></filter>
+<mask id="mask"><rect x="0" y="200" width="100" height="100" fill="url(#lin)"/></mask>
+<pattern id="dots" width="10" height="10" patternUnits="userSpaceOnUse"><circle cx="5" cy="5" r="3" fill="teal"/></pattern>
+</defs>
+<g clip-path="url(#one)"><rect width="80" height="80" fill="url(#lin)"/></g>
+<rect x="90" width="90" height="90" fill="orange" clip-path="url(#two)"/>
+<rect x="90" width="90" height="90" fill="navy" clip-path="url(#three)" opacity="0.6"/>
+<g transform="translate(200 10) rotate(20) scale(1.5 0.8)"><rect width="60" height="60" fill="url(#rad)" stroke="url(#lin)" stroke-width="6"/></g>
+<g opacity="0.5"><circle cx="320" cy="40" r="30" fill="red"/><circle cx="350" cy="40" r="30" fill="blue"/></g>
+<circle cx="40" cy="140" r="25" fill="green" filter="url(#blur)" transform="translate(5 5) scale(1.1)"/>
+<path d="M100 120 Q150 90 180 140 T190 180 M110 130 C120 200 150 200 160 130 Z" fill="none" stroke="black" stroke-width="4" stroke-dasharray="12 6" stroke-linecap="round" stroke-dashoffset="3"/>
+<path d="M210 110h60v60h-60zM225 125h30v30h-30z" fill="gray" fill-rule="evenodd" stroke="crimson" stroke-opacity="0.5" stroke-width="5" stroke-linejoin="bevel"/>
+<g style="mix-blend-mode:multiply"><rect x="250" y="150" width="60" height="40" fill="yellow"/></g>
+<rect x="0" y="200" width="100" height="100" fill="blue" mask="url(#mask)"/>
+<rect x="110" y="210" width="70" height="70" fill="url(#dots)"/>
+<rect x="190" y="210" width="70" height="30" fill="url(#clear)"/>
+<text x="190" y="280" font-family="dejavu" font-size="24" fill="black">Grüße <tspan fill="red">AV</tspan></text>
+<image x="330" y="100" width="60" height="60" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABcAAAARCAYAAAA2cze9AAAAhklEQVR4nLTQWwoCMQyF4aNGnbGjU1Tc/1IlUCUUq7n58EEeys+hBAATUOZGc2vfEQrnN39BWF7xbbouvkv1IU5pxJ/L+D7FYDnHD2E/4scQRXxy+/LnMj67KJdz/GRmjBcTR3xRM/y5jJ8VHt7lHL8M3N93ML52buJeo8s5XpuruCuAiucAdEgLz0KBUOcAAAAASUVORK5CYII="/>
+<svg x="330" y="200" width="60" height="60" viewBox="0 0 10 10"><rect width="20" height="5" fill="olive"/></svg>
+</svg>

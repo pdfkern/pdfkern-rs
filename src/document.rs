@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use crate::attach::Attachment;
 use crate::crypt::Protection;
 use crate::error::Error;
-use crate::font::Font;
+use crate::font::UsedFont;
 use crate::image::{ImageInfo, Picture};
 use crate::link::{Bookmark, LinkTarget, PageLink};
 use crate::object::{Dict, put, set, string, text_string};
@@ -29,6 +29,18 @@ fn size_of(name: &str) -> Option<(f64, f64)> {
         "letter" => (612.0, 792.0),
         "legal" => (612.0, 1008.0),
         "tabloid" => (792.0, 1224.0),
+        _ => return None,
+    })
+}
+
+/// The name in PDF of a rectangle of `set_page_box`.
+pub(crate) fn page_box(kind: &str) -> Option<&'static str> {
+    let lower = kind.to_lowercase();
+    Some(match lower.strip_suffix("box").unwrap_or(&lower) {
+        "trim" => "TrimBox",
+        "bleed" => "BleedBox",
+        "art" => "ArtBox",
+        "crop" => "CropBox",
         _ => return None,
     })
 }
@@ -192,14 +204,16 @@ pub struct Document {
 
     pub(crate) fonts: HashMap<String, usize>,
     /// Also those that another font replaced.
-    pub(crate) all_fonts: Vec<Font>,
+    pub(crate) all_fonts: Vec<UsedFont>,
     pub(crate) fallback: Vec<String>,
     /// The fallback of single families, by the key of the family without a style.
     pub(crate) fallback_of: HashMap<String, Vec<String>>,
     pub(crate) tfpdf: bool,
+    /// A character that no font has is not drawn.
+    pub(crate) hide_missing: bool,
     pub(crate) alias: String,
     pub(crate) images: HashMap<OsString, ImageInfo>,
-    pub(crate) pictures: Vec<Picture>,
+    pub(crate) pictures: Vec<Arc<Picture>>,
     /// The places in `pictures`, by the hash of the file.
     pub(crate) picture_of: HashMap<[u8; 32], usize>,
     /// By the address of the source and the page.
@@ -310,6 +324,7 @@ impl Document {
             fallback: Vec::new(),
             fallback_of: HashMap::new(),
             tfpdf: false,
+            hide_missing: false,
             alias: String::new(),
             images: HashMap::new(),
             pictures: Vec::new(),
@@ -634,13 +649,8 @@ impl Document {
     /// the part that is printed, "art" the content, and "crop" what a viewer shows. Unlike everywhere else, `y` counts
     /// from the bottom of the page.
     pub fn set_page_box(&mut self, kind: &str, x: f64, y: f64, w: f64, h: f64) {
-        let lower = kind.to_lowercase();
-        let key = match lower.strip_suffix("box").unwrap_or(&lower) {
-            "trim" => "TrimBox",
-            "bleed" => "BleedBox",
-            "art" => "ArtBox",
-            "crop" => "CropBox",
-            _ => return self.set_error(format!("the page box {kind:?} is not known")),
+        let Some(key) = page_box(kind) else {
+            return self.set_error(format!("the page box {kind:?} is not known"));
         };
         if self.drawn.is_some() {
             return self.set_error("a template cannot set a page box");
@@ -814,6 +824,13 @@ impl Document {
     /// tFPDF. A program that moves from PHP then keeps its layout.
     pub fn set_tfpdf_compat(&mut self, on: bool) {
         self.tfpdf = on;
+    }
+
+    /// Leaves out the characters that no font has, instead of a box, or "?" in a standard font. They take no space, and the
+    /// reader of the document does not see that something is missing: look at
+    /// [`set_fallback_fonts`](Self::set_fallback_fonts) first.
+    pub fn hide_missing_characters(&mut self, on: bool) {
+        self.hide_missing = on;
     }
 
     /// The name of a font, an image, ... on the current page.

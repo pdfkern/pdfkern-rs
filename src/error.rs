@@ -8,8 +8,10 @@ use std::sync::Arc;
 pub enum ErrorKind {
     /// Reading or writing failed. [`source`](std::error::Error::source) has the error of the system.
     Io,
-    /// A PDF file is encrypted.
+    /// A PDF file is encrypted, and it was opened without a password.
     Encrypted,
+    /// A PDF file is encrypted, and the password is not one of it.
+    WrongPassword,
     /// A font, an image or a PDF file is damaged, or it is a file of another type.
     Damaged,
     /// A font, an image or a PDF file uses something that this library does not read.
@@ -45,6 +47,13 @@ impl Error {
 
     pub(crate) fn encrypted(text: impl Into<String>) -> Self {
         Self::of(ErrorKind::Encrypted, text)
+    }
+
+    pub(crate) fn wrong_password() -> Self {
+        Self::of(
+            ErrorKind::WrongPassword,
+            "the password does not open the file",
+        )
     }
 
     pub(crate) fn damaged(text: impl Into<String>) -> Self {

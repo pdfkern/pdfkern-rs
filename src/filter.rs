@@ -22,10 +22,29 @@ pub(crate) fn pack(data: &[u8]) -> Vec<u8> {
 impl<S: Deref<Target = SourceData>> Reading<S> {
     /// Undoes the filters of a stream.
     pub fn unpack(&self, d: &Dict, packed: &[u8]) -> Result<Vec<u8>, Error> {
+        match self.unpack_image(d, packed)? {
+            (data, None) => Ok(data),
+            (_, Some(filter)) => Err(unknown(filter)),
+        }
+    }
+
+    /// Undoes the filters of a stream up to one that is a format for images, and returns its name.
+    pub fn unpack_image(
+        &self,
+        d: &Dict,
+        packed: &[u8],
+    ) -> Result<(Vec<u8>, Option<&'static str>), Error> {
         let params = self.list(get(d, "DecodeParms"))?;
         let filters = self.list(get(d, "Filter"))?;
         if filters.len() > 10 {
             return Err(Error::damaged("a stream has too many filters"));
+        }
+        if filters.is_empty() {
+            // many names can refer to one stream
+            self.unpacked.set(self.unpacked.get() + packed.len());
+            if self.unpacked.get() > MAX_UNPACKED {
+                return Err(Error::too_large("the streams are too large"));
+            }
         }
         let mut data = packed.to_vec();
         for (i, filter) in filters.iter().enumerate() {
@@ -34,6 +53,11 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
                 None => Dict::new(),
             };
             let filter = self.resolve(filter)?;
+            if i + 1 == filters.len()
+                && let Some(format) = image_format(&filter)
+            {
+                return Ok((data, Some(format)));
+            }
             let Value::Name(filter) = &*filter else {
                 return Err(Error::damaged("a filter has no name"));
             };
@@ -44,12 +68,7 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
                     let text = data.trim_ascii();
                     unascii85(before(text.strip_prefix(b"<~").unwrap_or(text), b"~>"))?
                 }
-                _ => {
-                    let filter = String::from_utf8_lossy(filter);
-                    return Err(Error::unsupported(format!(
-                        "the filter {filter} is not supported"
-                    )));
-                }
+                _ => return Err(unknown(&String::from_utf8_lossy(filter))),
             };
             self.unpacked.set(self.unpacked.get() + data.len());
             if i + 1 < filters.len() {
@@ -59,7 +78,7 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
                 return Err(Error::too_large("the streams are too large"));
             }
         }
-        Ok(data)
+        Ok((data, None))
     }
 
     /// Undoes the row filters that a Flate stream may have.
@@ -105,6 +124,24 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
         }
         Ok(out)
     }
+}
+
+/// The name of a filter that is a format for images.
+pub(crate) fn image_format(filter: &Value) -> Option<&'static str> {
+    let Value::Name(filter) = filter else {
+        return None;
+    };
+    Some(match filter.as_slice() {
+        b"DCTDecode" | b"DCT" => "DCTDecode",
+        b"JPXDecode" => "JPXDecode",
+        b"CCITTFaxDecode" | b"CCF" => "CCITTFaxDecode",
+        b"JBIG2Decode" => "JBIG2Decode",
+        _ => return None,
+    })
+}
+
+fn unknown(filter: &str) -> Error {
+    Error::unsupported(format!("the filter {filter} is not supported"))
 }
 
 /// What comes before the first `end`.

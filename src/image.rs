@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::io::{Cursor, Read, Write};
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::sync::Arc;
 
 use flate2::bufread::{DeflateDecoder, ZlibDecoder};
 use flate2::write::ZlibEncoder;
@@ -28,6 +29,51 @@ pub(crate) struct Picture {
     data: Vec<u8>,
     /// The transparency.
     mask: Option<Box<Picture>>,
+}
+
+/// An image that is read, for [`Document::add_image`]. Many documents and threads can use it at the same time, and it is
+/// cheap to clone.
+///
+/// ```no_run
+/// use pdfkern::{Document, Image, ImageOptions};
+///
+/// let chart = Image::from_bytes(std::fs::read("chart.png")?)?;
+/// for language in ["en", "de"] {
+///     let mut pdf = Document::new("P", "mm", "A4", "");
+///     pdf.add_page();
+///     pdf.add_image("chart", &chart);
+///     pdf.image("chart", 20.0, 40.0, 100.0, 0.0, ImageOptions::default());
+///     // ...
+/// }
+/// # Ok::<(), pdfkern::Error>(())
+/// ```
+#[derive(Clone)]
+pub struct Image {
+    picture: Arc<Picture>,
+    /// The hash of the file.
+    sum: [u8; 32],
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image{:?}", self.size())
+    }
+}
+
+impl Image {
+    /// Reads the content of a PNG, JPEG or GIF file.
+    pub fn from_bytes(data: impl Into<Vec<u8>>) -> Result<Image, Error> {
+        let data = data.into();
+        Ok(Image {
+            sum: Sha256::digest(&data).into(),
+            picture: Arc::new(read_picture(data)?),
+        })
+    }
+
+    /// The width and the height in pixels.
+    pub fn size(&self) -> (usize, usize) {
+        (self.picture.width, self.picture.height)
+    }
 }
 
 /// An image that was registered.
@@ -114,23 +160,48 @@ impl Document {
 
     fn add_picture(&mut self, data: Vec<u8>) -> Result<ImageInfo, Error> {
         let sum = Sha256::digest(&data).into();
-        let picture = match self.picture_of.get(&sum) {
-            Some(picture) => *picture,
+        match self.picture_of.get(&sum) {
+            Some(picture) => Ok(self.image_info(*picture)),
             None => {
-                self.pictures.push(read_picture(data)?);
-                self.picture_of.insert(sum, self.pictures.len() - 1);
-                self.pictures.len() - 1
+                let picture = Arc::new(read_picture(data)?);
+                Ok(self.use_image(Image { picture, sum }))
             }
-        };
+        }
+    }
+
+    /// Adds an image under a name, which [`image`](Self::image) then takes in place of a file. It is stored once, also when
+    /// it has several names. A name that is in use keeps its image.
+    pub fn add_image(&mut self, name: &str, image: &Image) -> Option<ImageInfo> {
+        if self.error.is_some() {
+            return None;
+        }
+        if let Some(info) = self.get_image_info(name) {
+            return Some(info);
+        }
+        let info = self.use_image(image.clone());
+        self.images.insert(name.into(), info);
+        Some(info)
+    }
+
+    fn use_image(&mut self, image: Image) -> ImageInfo {
+        let next = self.pictures.len();
+        let picture = *self.picture_of.entry(image.sum).or_insert(next);
+        if picture == next {
+            self.pictures.push(image.picture);
+        }
+        self.image_info(picture)
+    }
+
+    fn image_info(&self, picture: usize) -> ImageInfo {
         let (width, height) = self
             .pictures
             .get(picture)
             .map_or((0, 0), |p| (p.width, p.height));
-        Ok(ImageInfo {
+        ImageInfo {
             picture,
             width: width as f64 / self.k,
             height: height as f64 / self.k,
-        })
+        }
     }
 
     /// A registered image.
@@ -233,7 +304,7 @@ fn check_pixels(width: usize, height: usize) -> Result<(), Error> {
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
-fn read_picture(data: Vec<u8>) -> Result<Picture, Error> {
+pub(crate) fn read_picture(data: Vec<u8>) -> Result<Picture, Error> {
     if data.starts_with(b"\xFF\xD8") {
         read_jpeg(data)
     } else if data.starts_with(PNG) {
@@ -660,6 +731,16 @@ fn pack_pixels(
             (*c, *to) = ([r, g, b], a);
         }
         Ok(all_opaque(alpha))
+    })
+}
+
+/// Makes a picture of pixels with red, green, blue and alpha.
+#[cfg(feature = "svg")]
+pub(crate) fn rgba_picture(size: (usize, usize), pixels: &[u8]) -> Result<Picture, Error> {
+    // what is clear is white: a viewer that makes the picture smaller mixes it into the edges
+    pack_pixels(size, pixels, 4, |p| match *p {
+        [r, g, b, a] if a > 0 => [r, g, b, a],
+        _ => [255, 255, 255, 0],
     })
 }
 

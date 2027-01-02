@@ -19,8 +19,16 @@ getrandom = "0.4"
 gif = { version = "0.14", default-features = false, features = ["std"] }
 md-5 = "0.11"
 png = "0.18"
+resvg = { version = "0.51", default-features = false, features = ["text", "raster-images"], optional = true }
 sha2 = "0.11"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+
+[features]
+# Draws SVG with `Template::from_svg`. It needs Rust 1.89.
+svg = ["dep:resvg"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dev-dependencies]
 peak_alloc = "0.3"

@@ -335,7 +335,7 @@ impl SpotColor {
 }
 
 /// The function that goes from one colour to another.
-fn blend(from: Value, to: Value) -> Dict {
+pub(crate) fn blend(from: Value, to: Value) -> Dict {
     dict([
         ("FunctionType", Value::Int(2)),
         ("Domain", array([0i64, 1])),

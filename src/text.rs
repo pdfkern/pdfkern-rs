@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use crate::document::{Document, Resource};
-use crate::font::{Char, Font};
+use crate::font::{Char, UsedFont};
 use crate::object::{Num as N, put};
 use crate::script::{breaks_thai, text_direction};
 
@@ -79,6 +79,42 @@ impl Document {
         }
         let width = width_of(&self.chars(txt));
         self.units(width)
+    }
+
+    /// Makes the font smaller until `txt` is at most `width` wide, but not smaller than `smallest` points. It returns whether
+    /// the text fits then. A cell needs a [`get_cell_margin`](Self::get_cell_margin) on both sides of the text.
+    ///
+    /// ```
+    /// # let mut pdf = pdfkern::Document::new("P", "mm", "A4", "");
+    /// # pdf.add_page();
+    /// pdf.set_font("Helvetica", "B", 24.0);
+    /// let name = "Maximiliane Friederike von Hohenstein-Wittgenstein";
+    /// assert!(pdf.shrink_font_to_fit(name, 120.0, 8.0));
+    /// pdf.text(45.0, 100.0, name);
+    /// # assert!(pdf.get_string_width(name) <= 120.0 && pdf.get_font_size().0 > 10.0);
+    /// ```
+    pub fn shrink_font_to_fit(&mut self, txt: &str, width: f64, smallest: f64) -> bool {
+        let right = |v: f64| v > 0.0 && v.is_finite();
+        if !right(width) || !right(smallest) {
+            self.set_error(format!(
+                "a text cannot fit in a width of {width} with a font size of {smallest}"
+            ));
+            return false;
+        }
+        // once is enough, except with a word spacing, which stays as it is
+        for _ in 0..20 {
+            let now = self.get_string_width(txt);
+            if now <= width || self.error.is_some() {
+                break;
+            }
+            let size = self.state.font_size;
+            let fits = (size * width / now * (1.0 - 1e-9)).max(smallest).min(size);
+            if fits == size {
+                break;
+            }
+            self.state.font_size = fits;
+        }
+        self.error.is_none() && self.get_string_width(txt) <= width
     }
 
     /// Sets a text, "{nb}" when empty, that becomes the number of pages of the whole document. Call it before the text is
@@ -223,7 +259,10 @@ impl Document {
 
     /// Adds the number `n` as the font draws it.
     fn append_digits(&self, out: &mut Vec<u8>, font: usize, n: usize) {
-        let wide = matches!(self.all_fonts.get(font), Some(Font { ttf: Some(_), .. }));
+        let wide = matches!(
+            self.all_fonts.get(font),
+            Some(UsedFont { ttf: Some(_), .. })
+        );
         out.push(b'<');
         for digit in n.to_string().chars() {
             let code = self.char_of(font, digit).map_or(0, |c| c.code);
