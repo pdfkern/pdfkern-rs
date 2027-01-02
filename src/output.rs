@@ -156,10 +156,10 @@ impl Writer<'_> {
                 {
                     self.put(r, Value::Null); // a way back to the whole file
                 }
-                Value::Stream(d, range) => {
-                    reading.scan(range.len())?; // streams can lie in each other
+                Value::Stream(d, packed) => {
+                    reading.scan(packed.range.len())?; // streams can lie in each other
                     let d = self.copy_dict(&source, &d);
-                    self.put_stream(r, d, source.0.bytes(&range));
+                    self.put_stream(r, d, &source.0.bytes(&packed));
                 }
                 v => {
                     let v = self.copy(&source, &v);

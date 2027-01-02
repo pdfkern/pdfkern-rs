@@ -4,7 +4,7 @@
 )]
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,9 +18,41 @@ use crate::object::{Ref, Value, array, dict, name, put, set, string, utf16_be};
 use crate::output::Writer;
 use crate::sfnt::TrueType;
 
+/// A TrueType font that is read, for [`Document::add_font`]. Many documents and threads can use it at the same time, and it
+/// is cheap to clone.
+///
+/// ```no_run
+/// use pdfkern::{Document, Font};
+///
+/// let font = Font::from_bytes(std::fs::read("DejaVuSans.ttf")?)?;
+/// for language in ["en", "de"] {
+///     let mut pdf = Document::new("P", "mm", "A4", "");
+///     pdf.add_font("dejavu", "", &font);
+///     // ...
+/// }
+/// # Ok::<(), pdfkern::Error>(())
+/// ```
+#[derive(Clone)]
+pub struct Font(pub(crate) Arc<TrueType>);
+
+impl std::fmt::Debug for Font {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Font({})", self.0.ps_name)
+    }
+}
+
+impl Font {
+    /// Reads the content of a TrueType file.
+    pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> Result<Font, Error> {
+        Ok(Font(Arc::new(TrueType::parse(data.into())?)))
+    }
+}
+
 /// A font of a document: a TrueType font, or one of the 14 that every PDF viewer has.
-pub(crate) struct Font {
-    pub ttf: Option<TrueType>,
+pub(crate) struct UsedFont {
+    pub ttf: Option<Arc<TrueType>>,
+    /// The known results of `TrueType::kern`.
+    pub kerned: HashMap<(i64, i64), i64>,
     /// The drawn glyphs of a TrueType font, with the character of each.
     pub used: BTreeMap<i64, char>,
     /// The name of a standard font.
@@ -49,7 +81,7 @@ fn core_font(key: &str) -> Option<(&'static str, &'static [u16; 256])> {
     })
 }
 
-fn font_key(family: &str, style: &str) -> String {
+pub(crate) fn font_key(family: &str, style: &str) -> String {
     let style = style.to_uppercase();
     let letters = family.chars().filter(|c| *c != ' ');
     let mut key: String = letters.flat_map(char::to_lowercase).collect();
@@ -84,35 +116,43 @@ impl Document {
         style: &str,
         data: impl Into<Arc<[u8]>>,
     ) {
-        let key = font_key(family, style);
-        if self.error.is_some()
-            || self
-                .fonts
-                .get(&key)
-                .is_some_and(|f| self.all_fonts[*f].ttf.is_some())
-        {
+        if self.error.is_some() || self.has_ttf(&font_key(family, style)) {
             return;
         }
-        match TrueType::parse(data.into()) {
-            Ok(ttf) => {
-                let ttf = Some(ttf);
-                self.add_font(
-                    key,
-                    Font {
-                        ttf,
-                        used: BTreeMap::new(),
-                        core: "",
-                        widths: &widths::COURIER,
-                    },
-                );
-            }
+        match Font::from_bytes(data) {
+            Ok(font) => self.add_font(family, style, &font),
             Err(e) => self.set_error(e.within(format_args!("font {family}"))),
         }
     }
 
-    fn add_font(&mut self, key: String, font: Font) -> usize {
+    fn has_ttf(&self, key: &str) -> bool {
+        let font = self.fonts.get(key);
+        font.is_some_and(|f| self.all_fonts[*f].ttf.is_some())
+    }
+
+    /// [`add_utf8_font`](Self::add_utf8_font) with a font that is read already. The file of the document has its own copy of
+    /// the used glyphs.
+    pub fn add_font(&mut self, family: &str, style: &str, font: &Font) {
+        let key = font_key(family, style);
+        if self.error.is_none() && !self.has_ttf(&key) {
+            self.use_font(key, Some(font.0.clone()), ("", &widths::COURIER));
+        }
+    }
+
+    fn use_font(
+        &mut self,
+        key: String,
+        ttf: Option<Arc<TrueType>>,
+        (core, widths): (&'static str, &'static [u16; 256]),
+    ) -> usize {
         let number = self.all_fonts.len();
-        self.all_fonts.push(font);
+        self.all_fonts.push(UsedFont {
+            ttf,
+            kerned: HashMap::new(),
+            used: BTreeMap::new(),
+            core,
+            widths,
+        });
         self.fonts.insert(key, number);
         number
     }
@@ -151,20 +191,12 @@ impl Document {
         let font = match self.fonts.get(&key) {
             Some(font) => *font,
             None => {
-                let Some((core, widths)) = core_font(&key) else {
+                let Some(core) = core_font(&key) else {
                     return self.set_error(format!(
                         "the font {family:?} with the style {style:?} was not added"
                     ));
                 };
-                self.add_font(
-                    key,
-                    Font {
-                        ttf: None,
-                        used: BTreeMap::new(),
-                        core,
-                        widths,
-                    },
-                )
+                self.use_font(key, None, core)
             }
         };
         (self.state.font, self.state.family, self.state.style) =
@@ -277,6 +309,12 @@ impl Document {
             }
         }
         own.unwrap_or_else(|| {
+            if self.hide_missing {
+                return Char {
+                    hidden: true,
+                    ..Char::new(r, font)
+                };
+            }
             let mut c = Char::new(r, font); // glyph 0 is the box of a missing character
             let f = &self.all_fonts[font];
             if let Some(ttf) = &f.ttf {
@@ -345,7 +383,7 @@ fn win_ansi(r: char) -> Option<u8> {
     }
 }
 
-impl Font {
+impl UsedFont {
     fn has_own_encoding(&self) -> bool {
         matches!(self.core, "Symbol" | "ZapfDingbats")
     }

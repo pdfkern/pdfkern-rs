@@ -1,12 +1,9 @@
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::document::{Document, Page, Resource};
 use crate::error::Error;
-use crate::filter::MAX_UNPACKED;
 use crate::object::{Dict, Num as N, Ref, Value, append_value, array, dict, get, name, set};
 use crate::output::Writer;
 use crate::source::Source;
@@ -36,6 +33,8 @@ enum Kind {
     Imported(Source, usize),
     /// With the identity of its document.
     Drawn(Page, Arc<()>),
+    #[cfg(feature = "svg")]
+    Svg(crate::svg::Drawing),
     /// The drawing failed.
     None,
 }
@@ -217,6 +216,45 @@ impl Document {
 }
 
 impl Template {
+    /// Reads an SVG, for the feature `svg` of this crate. Every document can draw the template, and stores it once. A pixel
+    /// of the SVG is 1/96 inch, and [`size`](Self::size) is in points.
+    ///
+    /// Paths, lines, gradients, clippings, images and opacity stay sharp in any size. PDF has no filters, such as blur: an
+    /// element with a filter, a mask, a pattern, or a gradient that repeats or is partly transparent becomes a picture.
+    ///
+    /// A text becomes outlines, which a reader cannot search. `fonts` has the family, the style as in
+    /// [`add_font`](Document::add_font), and the font. A text without a font here is an error, and so are an image that is
+    /// not in the SVG itself and a damaged SVG. A bold or italic text takes the regular font of its family when that style is
+    /// not in `fonts`.
+    ///
+    /// Use it only for an SVG that you trust, such as a chart of your own program. resvg has no limit for references between
+    /// elements: a small file that is made to do harm can take very long or end the program with a stack overflow. Elements and attributes that SVG does not have are left out.
+    ///
+    /// ```
+    /// use pdfkern::{Document, Template};
+    ///
+    /// let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48">
+    ///     <circle cx="24" cy="24" r="20" fill="teal"/></svg>"#;
+    /// let chart = Template::from_svg(svg, &[])?;
+    /// assert_eq!(chart.size(), (72.0, 36.0));
+    /// let mut pdf = Document::new("P", "mm", "A4", "");
+    /// pdf.add_page();
+    /// pdf.use_template(&chart, 20.0, 20.0, 100.0, 0.0);
+    /// pdf.to_bytes()?;
+    /// # Ok::<(), pdfkern::Error>(())
+    /// ```
+    #[cfg(feature = "svg")]
+    pub fn from_svg(svg: &str, fonts: &[(&str, &str, &crate::Font)]) -> Result<Template, Error> {
+        let drawing = crate::svg::Drawing::parse(svg, fonts).map_err(|e| e.within("SVG"))?;
+        let (width, height) = drawing.size();
+        Ok(Template(Arc::new(Inner {
+            rect: [0.0, 0.0, width, height],
+            rotate: 0,
+            k: 1.0,
+            kind: Kind::Svg(drawing),
+        })))
+    }
+
     /// The width and the height of the page as a viewer shows it, in the unit of the document that made the template.
     pub fn size(&self) -> (f64, f64) {
         self.size_in(self.0.k)
@@ -257,6 +295,8 @@ impl Template {
                 set(&mut form, "Resources", w.resources(page)?);
                 return Ok(w.add_stream(form, w.doc.finish(&page.content)));
             }
+            #[cfg(feature = "svg")]
+            Kind::Svg(drawing) => return Ok(drawing.write(w)),
             Kind::None => return Err(Error::new("the template was not drawn")),
         };
         let page = page.ok_or_else(|| Error::new("the page does not exist"))?;
@@ -274,32 +314,8 @@ impl Template {
         let mut copied = Vec::new();
         append_value(&mut copied, &form.clone().into(), &mut |s| s.to_vec());
         reading.scan(copied.len())?;
-        // a page may use one stream many times: read and unpack it once. None is an entry itself
-        let (mut read, mut streams) = (HashMap::new(), Vec::new());
-        for v in reading.list(&page.contents)?.iter() {
-            let mut at = None;
-            read.insert(at, v.clone());
-            for _ in 0..32 {
-                let Some(Value::SrcRef(n)) = read.get(&at) else {
-                    break;
-                };
-                let n = *n;
-                at = Some(n);
-                if let Entry::Vacant(place) = read.entry(at) {
-                    place.insert(reading.object(n)?);
-                }
-            }
-            match read.get(&at) {
-                Some(Value::Stream(..)) => streams.push(at),
-                Some(Value::SrcRef(_)) => {
-                    return Err(Error::damaged("references go in a circle"));
-                }
-                _ => {}
-            }
-        }
-        if let [n] = streams.as_slice()
-            && let Some(Value::Stream(d, range)) = read.get(n)
-        {
+        let contents = reading.contents(&page.contents)?;
+        if let Some((d, packed)) = contents.single() {
             // it can stay packed
             for key in ["Filter", "DecodeParms"] {
                 match get(d, key) {
@@ -307,23 +323,9 @@ impl Template {
                     v => set(&mut form, key, w.copy(source, v)),
                 }
             }
-            return Ok(w.add_packed(form, reading.bytes(range)));
+            return Ok(w.add_packed(form, &reading.bytes(packed)));
         }
-        let (mut all, mut unpacked) = (Vec::new(), HashMap::new());
-        for n in streams {
-            let data = match (unpacked.entry(n), read.get(&n)) {
-                (Entry::Occupied(known), _) => known.into_mut(),
-                (Entry::Vacant(place), Some(Value::Stream(d, range))) => {
-                    place.insert(reading.unpack(d, reading.bytes(range))?)
-                }
-                _ => continue,
-            };
-            if all.len() + data.len() > MAX_UNPACKED {
-                return Err(Error::too_large("the content of a page is too large"));
-            }
-            all.extend_from_slice(data);
-            all.push(b'\n');
-        }
+        let all = reading.join(&contents)?;
         Ok(w.add_stream(form, all.into()))
     }
 }

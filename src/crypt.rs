@@ -1,13 +1,14 @@
 use std::fmt;
 use std::ops::BitOr;
 
-use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
 use md5::Md5;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::error::Error;
-use crate::object::{Dict, Value, dict, name, string};
+use crate::object::{Dict, Value, dict, get, name, string};
+use crate::read::text_byte;
 
 /// What a reader may do with a protected document that was opened without the owner password. Join permissions with `|`. A
 /// PDF viewer may ignore them.
@@ -29,6 +30,14 @@ impl Permission {
     pub const ASSEMBLE: Permission = Permission(1 << 10);
     /// Print in full quality; not with RC4.
     pub const PRINT_IN_FULL: Permission = Permission(1 << 11);
+
+    /// All of them.
+    pub(crate) const ALL: Permission = Permission(0xD3C);
+
+    /// Whether all permissions of `other` are in it.
+    pub fn contains(self, other: Permission) -> bool {
+        self.0 & other.0 == other.0
+    }
 }
 
 impl BitOr for Permission {
@@ -127,6 +136,10 @@ fn old_password(s: &[u8]) -> [u8; 32] {
         .ok()
         .and_then(|s| s.chars().map(|c| u8::try_from(c).ok()).collect());
     let password: Vec<u8> = latin.unwrap_or_else(|| s.to_vec());
+    filled(&password)
+}
+
+fn filled(password: &[u8]) -> [u8; 32] {
     let mut out = [0; 32];
     for (to, c) in out.iter_mut().zip(password.iter().chain(&PASSWORD_FILL)) {
         *to = *c;
@@ -161,6 +174,24 @@ fn cbc(
         cipher.encrypt_block(&mut block);
         last = block.into();
         *part = last;
+    }
+}
+
+/// Undoes [`cbc`].
+fn undo_cbc(
+    cipher: &impl BlockCipherDecrypt<BlockSize = aes::cipher::consts::U16>,
+    mut last: [u8; 16],
+    data: &mut [u8],
+) {
+    for part in data.as_chunks_mut::<16>().0 {
+        let sealed = *part;
+        let mut block = Array::from(sealed);
+        cipher.decrypt_block(&mut block);
+        *part = block.into();
+        for (c, before) in part.iter_mut().zip(last) {
+            *c ^= before;
+        }
+        last = sealed;
     }
 }
 
@@ -327,5 +358,285 @@ impl Sealer {
                 Ok(out)
             }
         }
+    }
+}
+
+/// How strings or streams of a source are encrypted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Method {
+    Plain,
+    Rc4,
+    Aes128,
+    Aes256,
+}
+
+/// Undoes the encryption of a source.
+pub(crate) struct Opener {
+    key: Vec<u8>,
+    pub strings: Method,
+    pub streams: Method,
+    /// The entry CF: what a stream can choose by name.
+    filters: Dict,
+    version: i64,
+    /// The streams with metadata are not encrypted.
+    pub plain_metadata: bool,
+    pub permissions: Permission,
+}
+
+fn first<const N: usize>(v: &[u8]) -> Option<&[u8; N]> {
+    v.first_chunk()
+}
+
+/// The encryption that an entry of CF describes.
+fn method_of(filters: &Dict, version: i64, filter: &Value) -> Result<Method, Error> {
+    if matches!(filter, Value::Null) || *filter == name("Identity") {
+        return Ok(Method::Plain);
+    }
+    let Value::Name(filter) = filter else {
+        return Err(Error::damaged("the encryption of the file is damaged"));
+    };
+    let Some(Value::Dict(filter)) = filters.get(filter) else {
+        return Err(Error::damaged("the encryption of a stream is missing"));
+    };
+    match (get(filter, "CFM"), version) {
+        (Value::Null, _) => Ok(Method::Plain),
+        (Value::Name(m), _) if m == b"None" => Ok(Method::Plain),
+        (Value::Name(m), 4) if m == b"V2" => Ok(Method::Rc4),
+        (Value::Name(m), 4) if m == b"AESV2" => Ok(Method::Aes128),
+        (Value::Name(m), 5) if m == b"AESV3" => Ok(Method::Aes256),
+        _ => Err(Error::unsupported(
+            "the encryption of the file is not supported",
+        )),
+    }
+}
+
+impl Opener {
+    /// Checks the password. `d` is the Encrypt dictionary and `id` the first ID of the file.
+    pub fn new(d: &Dict, id: &[u8], password: &str) -> Result<Opener, Error> {
+        let unknown = || Error::unsupported("the encryption of the file is not supported");
+        let damaged = || Error::damaged("the encryption of the file is damaged");
+        let number = |key, standard| match get(d, key) {
+            Value::Int(n) => *n,
+            _ => standard,
+        };
+        let text = |key| match get(d, key) {
+            Value::Str(s) => s.as_slice(),
+            _ => &[],
+        };
+        if *get(d, "Filter") != name("Standard") {
+            return Err(unknown());
+        }
+        let (version, revision) = (number("V", 0), number("R", 0));
+        let filters = match get(d, "CF") {
+            Value::Dict(filters) if version >= 4 => filters.clone(),
+            _ => Dict::new(),
+        };
+        let method = |key| method_of(&filters, version, get(d, key));
+        let (size, strings, streams) = match (version, revision) {
+            (1, 2 | 3) => (5, Method::Rc4, Method::Rc4),
+            (2, 2 | 3) => {
+                let bits = number("Length", 40);
+                if !(40..=128).contains(&bits) || bits % 8 != 0 {
+                    return Err(unknown());
+                }
+                (bits as usize / 8, Method::Rc4, Method::Rc4)
+            }
+            (4, 4) => (16, method("StrF")?, method("StmF")?),
+            (5, 5 | 6) => (32, method("StrF")?, method("StmF")?),
+            _ => return Err(unknown()),
+        };
+        // Some programs write it without the sign.
+        let permissions = number("P", 0) as u32;
+        let plain_metadata = version >= 4 && *get(d, "EncryptMetadata") == Value::Bool(false);
+        let (o, u) = (text("O"), text("U"));
+        let key = if version == 5 {
+            let (o, u) = (
+                first::<48>(o).ok_or_else(damaged)?,
+                first::<48>(u).ok_or_else(damaged)?,
+            );
+            let wrapped = [text("OE"), text("UE")].map(|v| first::<32>(v).copied());
+            let [Some(oe), Some(ue)] = wrapped else {
+                return Err(damaged());
+            };
+            new_key(password.as_bytes(), (o, oe), (u, ue), revision)
+        } else {
+            let o = first::<32>(o).ok_or_else(damaged)?;
+            let u = first::<16>(u).ok_or_else(damaged)?;
+            let old = Old {
+                o,
+                u,
+                id,
+                permissions,
+                strong: revision >= 3,
+                plain_metadata,
+                size,
+            };
+            old.key(password.as_bytes())
+        };
+        Ok(Opener {
+            key: key.ok_or_else(Error::wrong_password)?,
+            strings,
+            streams,
+            filters,
+            version,
+            plain_metadata,
+            permissions: Permission(permissions & Permission::ALL.0),
+        })
+    }
+
+    /// The encryption with a name.
+    pub fn method(&self, name: &Value) -> Result<Method, Error> {
+        method_of(&self.filters, self.version, name)
+    }
+
+    /// Decrypts a string or a stream of object `n`. Data that ends too early gives what is there, as in other readers.
+    pub fn open(&self, method: Method, n: i64, generation: i64, data: &[u8]) -> Vec<u8> {
+        let key = |salt: &[u8]| {
+            let [a, b, c, ..] = n.to_le_bytes();
+            let [d, e, ..] = generation.to_le_bytes();
+            let size = (self.key.len() + 5).min(16);
+            (md5_of(&[&self.key, &[a, b, c, d, e], salt]), size)
+        };
+        if method == Method::Plain {
+            return data.to_vec();
+        }
+        if method == Method::Rc4 {
+            let (key, size) = key(&[]);
+            return rc4(key.get(..size).unwrap_or(&key), data);
+        }
+        let Some((iv, text)) = data.split_first_chunk::<16>() else {
+            return Vec::new();
+        };
+        let mut out = text.as_chunks::<16>().0.as_flattened().to_vec();
+        if method == Method::Aes128 {
+            undo_cbc(&Aes128::new(&key(b"sAlT").0.into()), *iv, &mut out);
+        } else if let Some(key) = first::<32>(&self.key) {
+            undo_cbc(&Aes256::new(&(*key).into()), *iv, &mut out);
+        }
+        if let Some(padding @ 1..=16) = out.last().copied() {
+            out.truncate(out.len().saturating_sub(padding.into()));
+        }
+        out
+    }
+
+    /// Decrypts the strings in a value of object `n`.
+    pub fn open_strings(&self, n: i64, generation: i64, v: &mut Value) {
+        match v {
+            Value::Str(s) => *s = self.open(self.strings, n, generation, s),
+            Value::Array(list) => {
+                for v in list {
+                    self.open_strings(n, generation, v);
+                }
+            }
+            Value::Dict(d) | Value::Stream(d, _) => {
+                for v in d.values_mut() {
+                    self.open_strings(n, generation, v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The key of a file with 256 bits, when the password is one of it. Each password has what checks it and what wraps the key.
+fn new_key(
+    password: &[u8],
+    (o, oe): (&[u8; 48], [u8; 32]),
+    (u, ue): (&[u8; 48], [u8; 32]),
+    revision: i64,
+) -> Option<Vec<u8>> {
+    let password = password.get(..127).unwrap_or(password);
+    let hash = |salt: &[u8], u: &[u8]| {
+        if revision == 5 {
+            // of Acrobat 9, before PDF 2.0
+            return Sha256::new()
+                .chain_update(password)
+                .chain_update(salt)
+                .chain_update(u)
+                .finalize()
+                .into();
+        }
+        hash256(password, salt, u)
+    };
+    for (check, mut key, more) in [(o, oe, u.as_slice()), (u, ue, &[])] {
+        let (want, salts) = check.split_at(32);
+        let (check, wrap) = salts.split_at(8);
+        let got: [u8; 32] = hash(check, more);
+        if got == want {
+            let wrap: [u8; 32] = hash(wrap, more);
+            undo_cbc(&Aes256::new(&wrap.into()), [0; 16], &mut key);
+            return Some(key.to_vec());
+        }
+    }
+    None
+}
+
+/// What checks the passwords of a file with up to 128 bits.
+struct Old<'a> {
+    o: &'a [u8; 32],
+    /// The part that counts.
+    u: &'a [u8; 16],
+    id: &'a [u8],
+    permissions: u32,
+    /// Not the first version, of 40 bits: it hashes more often.
+    strong: bool,
+    plain_metadata: bool,
+    size: usize,
+}
+
+impl Old<'_> {
+    /// The key, when the password is one of the file.
+    fn key(&self, password: &[u8]) -> Option<Vec<u8>> {
+        // Some programs, such as those in PHP, take the bytes of UTF-8 as they are. PDF has its own encoding, which differs
+        // from Latin-1 for letters such as the euro sign.
+        let own = std::str::from_utf8(password).ok();
+        let own = own.and_then(|s| s.chars().map(text_byte).collect::<Option<Vec<u8>>>());
+        self.key_of(&old_password(password))
+            .or_else(|| self.key_of(&filled(&own?)))
+            .or_else(|| self.key_of(&filled(password)))
+    }
+
+    fn key_of(&self, password: &[u8; 32]) -> Option<Vec<u8>> {
+        self.key_of_user(password).or_else(|| {
+            // the owner password unwraps the other one
+            let mut hash = md5_of(&[password]);
+            if self.strong {
+                for _ in 0..50 {
+                    hash = md5_of(&[&hash]);
+                }
+            }
+            let user = self.rc4(hash.get(..self.size)?, self.o, true);
+            self.key_of_user(first::<32>(&user)?)
+        })
+    }
+
+    fn key_of_user(&self, password: &[u8; 32]) -> Option<Vec<u8>> {
+        let more: &[u8] = if self.plain_metadata { &[0xFF; 4] } else { &[] };
+        let permissions = self.permissions.to_le_bytes();
+        let mut hash = md5_of(&[password, self.o, &permissions, self.id, more]);
+        if self.strong {
+            for _ in 0..50 {
+                hash = md5_of(&[hash.get(..self.size)?]);
+            }
+        }
+        let key = hash.get(..self.size)?;
+        let want = if self.strong {
+            self.rc4(key, &md5_of(&[&PASSWORD_FILL, self.id]), false)
+        } else {
+            rc4(key, &PASSWORD_FILL)
+        };
+        want.starts_with(self.u).then(|| key.to_vec())
+    }
+
+    /// RC4, and in a later version 20 times with changed keys.
+    fn rc4(&self, key: &[u8], data: &[u8], back: bool) -> Vec<u8> {
+        if !self.strong {
+            return rc4(key, data);
+        }
+        (0..20).fold(data.to_vec(), |data, i| {
+            let change = if back { 19 - i } else { i };
+            let key: Vec<u8> = key.iter().map(|c| c ^ change).collect();
+            rc4(&key, &data)
+        })
     }
 }

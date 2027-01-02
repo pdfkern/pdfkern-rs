@@ -126,9 +126,10 @@ impl Document {
                 && !last.alias
                 && c.font == last.font
                 && c.run == last.run
-                && let Some(ttf) = &mut self.all_fonts[c.font].ttf
+                && let font = &mut self.all_fonts[c.font]
+                && let Some(ttf) = &font.ttf
             {
-                c.kern = ttf.kern(last.code, c.code);
+                c.kern = ttf.kern(&mut font.kerned, last.code, c.code);
             }
             last = Some(*c);
         }

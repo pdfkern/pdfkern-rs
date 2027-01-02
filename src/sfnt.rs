@@ -101,8 +101,6 @@ pub(crate) struct TrueType {
     pairs: Vec<Vec<i64>>,
     /// The subtables of the older table kern, for a font without them.
     old_pairs: Vec<i64>,
-    /// The results of `kern`.
-    kerned: HashMap<(i64, i64), i64>,
 }
 
 fn damaged() -> Error {
@@ -110,6 +108,12 @@ fn damaged() -> Error {
 }
 
 impl TrueType {
+    /// The content of the font file.
+    #[cfg(feature = "svg")]
+    pub fn file(&self) -> Arc<[u8]> {
+        self.data.clone()
+    }
+
     pub fn parse(data: Arc<[u8]>) -> Result<TrueType, Error> {
         let file = Table(&data);
         let base = if file.part(0, 4).0 == b"ttcf" {
@@ -173,7 +177,6 @@ impl TrueType {
             on_marks: Vec::new(),
             pairs: Vec::new(),
             old_pairs: Vec::new(),
-            kerned: HashMap::new(),
         };
         f.read()?;
         Ok(f)
@@ -510,15 +513,16 @@ impl TrueType {
     }
 
     /// How much further apart than their widths two glyphs stand, in 1/1000 of the size. It is mostly negative.
-    pub fn kern(&mut self, first: i64, second: i64) -> i64 {
+    /// `known` keeps the results.
+    pub fn kern(&self, known: &mut HashMap<(i64, i64), i64>, first: i64, second: i64) -> i64 {
         if self.pairs.is_empty() && self.old_pairs.is_empty() {
             return 0;
         }
-        if let Some(v) = self.kerned.get(&(first, second)) {
+        if let Some(v) = known.get(&(first, second)) {
             return *v;
         }
         let v = self.scale(self.find_kern(first, second));
-        self.kerned.insert((first, second), v);
+        known.insert((first, second), v);
         v
     }
 

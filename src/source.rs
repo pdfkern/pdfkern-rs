@@ -1,14 +1,16 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::{Deref, Range};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::crypt::{Method, Opener, Permission};
 use crate::error::Error;
 use crate::filter::MAX_UNPACKED;
 use crate::lexer::{Lexer, MAX_DEPTH, integer};
-use crate::object::{Dict, Value, get};
+use crate::object::{Dict, Packed, Value, get, name, set};
 
 /// An existing PDF file whose pages can be drawn in a new document. See
 /// [`Document::import_page`](crate::Document::import_page).
@@ -45,6 +47,10 @@ pub(crate) struct SourceData {
     start: usize,
     xref: HashMap<i64, Place>,
     root: Value,
+    /// The dictionary of document information.
+    pub info: Value,
+    /// Undoes the encryption.
+    opener: Option<Opener>,
     pub pages: Vec<SourcePage>,
     groups: Mutex<Groups>,
 }
@@ -61,6 +67,10 @@ pub(crate) struct Reading<S> {
     pub wasted: Cell<usize>,
     /// The sizes of the streams that were searched for their end, by their place.
     ends: RefCell<HashMap<usize, usize>>,
+    /// The filters of a stream are read.
+    in_crypt: Cell<bool>,
+    /// An object stream is read.
+    in_group: Cell<bool>,
     /// The object streams that were used.
     used: RefCell<HashSet<i64>>,
     /// Their unpacked size.
@@ -101,6 +111,10 @@ enum Place {
 }
 
 pub(crate) struct SourcePage {
+    /// The number of its object.
+    pub number: Option<i64>,
+    pub media: [f64; 4],
+    pub crop: Option<[f64; 4]>,
     pub contents: Value,
     pub resources: Arc<Value>,
     pub group: Value,
@@ -126,9 +140,37 @@ impl Source {
         Source::open(data).map_err(wrong)
     }
 
-    /// Reads a PDF from memory. An encrypted or a damaged file is an error.
+    /// Reads a PDF from memory. An encrypted or a damaged file is an error, also an encrypted one that needs no password:
+    /// see [`open_with_password`](Self::open_with_password).
     pub fn open(data: impl Into<Arc<[u8]>>) -> Result<Source, Error> {
-        let file = data.into();
+        Source::read(data.into(), None)
+    }
+
+    /// [`open`](Self::open) for an encrypted PDF. Either of its two passwords opens it, and an empty one opens a file that
+    /// everybody may read. With another password the error has the kind
+    /// [`WrongPassword`](crate::ErrorKind::WrongPassword). A file that is not encrypted opens with any password.
+    ///
+    /// The letters of the password are taken as they are given, as in [`Protection`](crate::Protection).
+    ///
+    /// It reads RC4 and AES with keys of 40 to 256 bits. Pages of the file can be imported, and then have the protection of
+    /// the new document: look at [`permissions`](Self::permissions) when it matters what the author allows.
+    ///
+    /// ```
+    /// use pdfkern::{Document, ErrorKind, Protection, Source};
+    ///
+    /// let mut pdf = Document::new("P", "mm", "A4", "");
+    /// pdf.set_protection(Protection { user_password: "secret".into(), ..Protection::default() });
+    /// let bytes = pdf.to_bytes()?;
+    /// assert_eq!(Source::open_with_password(bytes.clone(), "secret")?.page_count(), 1);
+    /// let wrong = Source::open_with_password(bytes, "other").unwrap_err();
+    /// assert_eq!(wrong.kind(), ErrorKind::WrongPassword);
+    /// # Ok::<(), pdfkern::Error>(())
+    /// ```
+    pub fn open_with_password(data: impl Into<Arc<[u8]>>, password: &str) -> Result<Source, Error> {
+        Source::read(data.into(), Some(password))
+    }
+
+    fn read(file: Arc<[u8]>, password: Option<&str>) -> Result<Source, Error> {
         let head = file.get(..1024).unwrap_or(&file);
         let start = find(head, b"%PDF-").ok_or_else(|| Error::damaged("not a PDF file"))?;
         let s = SourceData {
@@ -136,11 +178,14 @@ impl Source {
             start,
             xref: HashMap::new(),
             root: Value::Null,
+            info: Value::Null,
+            opener: None,
             pages: Vec::new(),
             groups: Mutex::default(),
         };
         let mut r = Reading::new(Box::new(s));
-        r.read_xref().map_err(|e| e.within("read the PDF"))?;
+        r.read_xref(password)
+            .map_err(|e| e.within("read the PDF"))?;
         r.source.pages = r.read_pages().map_err(|e| e.within("read the pages"))?;
         Ok(Source(r.source.into()))
     }
@@ -149,6 +194,29 @@ impl Source {
     pub fn page_count(&self) -> usize {
         self.0.pages.len()
     }
+
+    /// Whether the file is encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.0.opener.is_some()
+    }
+
+    /// What the author allows a reader who has not the owner password. A file without encryption allows all.
+    pub fn permissions(&self) -> Permission {
+        self.0
+            .opener
+            .as_ref()
+            .map_or(Permission::ALL, |o| o.permissions)
+    }
+
+    /// The version of PDF that the file starts with, such as "1.7".
+    pub fn version(&self) -> String {
+        let after = self.0.data().get(5..).unwrap_or_default();
+        let version = after
+            .iter()
+            .take(8)
+            .take_while(|c| c.is_ascii_digit() || **c == b'.');
+        version.map(|c| char::from(*c)).collect()
+    }
 }
 
 impl SourceData {
@@ -156,9 +224,15 @@ impl SourceData {
         self.file.get(self.start..).unwrap_or_default()
     }
 
-    /// The packed data of a stream.
-    pub fn bytes(&self, range: &Range<usize>) -> &[u8] {
-        self.data().get(range.clone()).unwrap_or_default()
+    /// The packed data of a stream, without its encryption.
+    pub fn bytes(&self, packed: &Packed) -> Cow<'_, [u8]> {
+        let data = self.data().get(packed.range.clone()).unwrap_or_default();
+        match (&self.opener, packed.sealed) {
+            (Some(opener), Some((n, generation, method))) => {
+                opener.open(method, n, generation, data).into()
+            }
+            _ => data.into(),
+        }
     }
 
     /// A lexer at a byte of the file, if there is one.
@@ -172,13 +246,14 @@ impl SourceData {
 
 impl Reading<Box<SourceData>> {
     /// Reads the tables of all revisions, the newest first.
-    fn read_xref(&mut self) -> Result<(), Error> {
+    fn read_xref(&mut self, password: Option<&str>) -> Result<(), Error> {
         const MARKER: &[u8] = b"startxref";
         let data = self.data();
         let at = data.windows(MARKER.len()).rposition(|w| w == MARKER);
         let at = at.ok_or_else(|| Error::damaged("startxref is missing"))?;
         let mut next = VecDeque::from([Lexer::new(data, at + MARKER.len()).value(0)?]);
         let mut seen = HashSet::new();
+        let (mut encrypt, mut id) = (Value::Null, Value::Null);
         while let Some(offset) = next.pop_front() {
             let Value::Int(offset) = offset else {
                 return Err(Self::lost_table());
@@ -190,16 +265,41 @@ impl Reading<Box<SourceData>> {
                 continue;
             }
             let trailer = self.read_section(offset)?;
-            if *get(&trailer, "Encrypt") != Value::Null {
+            if password.is_none() && *get(&trailer, "Encrypt") != Value::Null {
                 return Err(Error::encrypted("the file is encrypted"));
             }
-            if self.root == Value::Null {
-                self.source.root = get(&trailer, "Root").clone();
+            for (v, key) in [
+                (&mut self.source.root, "Root"),
+                (&mut self.source.info, "Info"),
+                (&mut encrypt, "Encrypt"),
+                (&mut id, "ID"),
+            ] {
+                if *v == Value::Null {
+                    *v = get(&trailer, key).clone();
+                }
             }
             match get(&trailer, "Prev") {
                 Value::Null => {}
                 v => next.push_back(v.clone()),
             }
+        }
+        if let Some(password) = password
+            && encrypt != Value::Null
+        {
+            let damaged = || Error::damaged("the encryption of the file is damaged");
+            let Value::Dict(d) = self.resolve_all(&encrypt, 4)? else {
+                return Err(damaged());
+            };
+            let id = match self.list(&id)?.first() {
+                Some(v) => self.resolve(v)?.into_owned(),
+                None => Value::Null,
+            };
+            let id = if let Value::Str(id) = id {
+                id
+            } else {
+                Vec::new()
+            };
+            self.source.opener = Some(Opener::new(&d, &id, password)?);
         }
         Ok(())
     }
@@ -278,13 +378,14 @@ impl Reading<Box<SourceData>> {
     }
 
     fn read_xref_stream(&mut self, offset: i64) -> Result<Dict, Error> {
-        let Value::Stream(d, range) = self.object_at(offset)?.0 else {
+        let Value::Stream(d, mut packed) = self.object_at(offset)?.0 else {
             return Err(Self::lost_table());
         };
+        packed.sealed = None; // this stream never is
         if !matches!(get(&d, "Type"), Value::Name(n) if n == b"XRef") {
             return Err(Self::lost_table());
         }
-        let data = self.unpack_direct(&d, &range)?;
+        let data = self.unpack_direct(&d, &packed)?;
         let Value::Array(w) = get(&d, "W") else {
             return Err(Error::damaged("the cross-reference stream has no widths"));
         };
@@ -350,6 +451,8 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
             unpacked: Cell::new(0),
             wasted: Cell::new(0),
             ends: RefCell::default(),
+            in_crypt: Cell::new(false),
+            in_group: Cell::new(false),
             used: RefCell::default(),
             grouped: Cell::new(0),
         }
@@ -367,7 +470,7 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
         Ok(())
     }
 
-    /// Reads "12 0 obj ..." at a byte of the file and returns the value and its number.
+    /// Reads "12 0 obj ..." at a byte of the file and returns the value, without encryption, and its number.
     fn object_at(&self, offset: i64) -> Result<(Value, i64), Error> {
         let mut l = self
             .lexer(offset)
@@ -376,8 +479,75 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
         let mut data = 0;
         let object = self.read_object(&mut l, offset, &mut data);
         let counted = self.scan(l.read(begin) - data);
-        let object = object?;
-        counted.map(|()| object)
+        let (mut v, n, generation) = object?;
+        counted?;
+        if let Some(opener) = &self.opener {
+            opener.open_strings(n, generation, &mut v);
+        }
+        if let Value::Stream(d, packed) = &mut v {
+            self.take_crypt(d, packed, (n, generation))?;
+        }
+        Ok((v, n))
+    }
+
+    /// Finds out how a stream is encrypted, and removes the filter Crypt, which can say so. An unencrypted file can have it
+    /// too.
+    fn take_crypt(
+        &self,
+        d: &mut Dict,
+        packed: &mut Packed,
+        (n, generation): (i64, i64),
+    ) -> Result<(), Error> {
+        if self.in_group.get() {
+            check_direct(d)?; // the group is locked while it is read
+        }
+        let Some(opener) = &self.opener else {
+            if first_is_crypt(get(d, "Filter")) {
+                self.remove_crypt(d)?;
+            }
+            return Ok(());
+        };
+        let mut method = opener.streams;
+        if opener.plain_metadata && *get(d, "Type") == name("Metadata") {
+            method = Method::Plain;
+        }
+        if self.in_group.get() {
+            if first_is_crypt(get(d, "Filter")) {
+                method = opener.method(get(&self.remove_crypt(d)?, "Name"))?;
+            }
+        } else if !self.in_crypt.replace(true) {
+            // The filter may be a reference, even to this stream: what is read for it is not looked at again.
+            let is_crypt = self
+                .resolve(get(d, "Filter"))
+                .map(|filter| first_is_crypt(&filter));
+            let parms = is_crypt.and_then(|yes| yes.then(|| self.remove_crypt(d)).transpose());
+            self.in_crypt.set(false);
+            if let Some(parms) = parms? {
+                method = opener.method(get(&parms, "Name"))?;
+            }
+        }
+        packed.sealed = Some((n, generation, method));
+        Ok(())
+    }
+
+    /// Removes the first filter of a stream and returns its parameters.
+    fn remove_crypt(&self, d: &mut Dict) -> Result<Dict, Error> {
+        let mut filters = self.list(get(d, "Filter"))?.into_owned();
+        let mut params = self.list(get(d, "DecodeParms"))?.into_owned();
+        filters.remove(0);
+        let first = if params.is_empty() {
+            Value::Null
+        } else {
+            params.remove(0)
+        };
+        let first = self.dict(&first)?.unwrap_or_default();
+        let first = first
+            .into_iter()
+            .map(|(k, v)| Ok((k, self.resolve(&v)?.into_owned())))
+            .collect::<Result<Dict, Error>>()?;
+        set(d, "Filter", Value::Array(filters));
+        set(d, "DecodeParms", Value::Array(params));
+        Ok(first)
     }
 
     /// `data` gets the size of a stream that was not searched.
@@ -386,25 +556,32 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
         l: &mut Lexer<'_>,
         offset: i64,
         data: &mut usize,
-    ) -> Result<(Value, i64), Error> {
+    ) -> Result<(Value, i64, i64), Error> {
         l.skip_space();
         let n = integer(l.word());
         l.skip_space();
-        l.word();
+        let generation = integer(l.word()).unwrap_or_default();
         l.skip_space();
         let (Some(n), true) = (n, l.has("obj")) else {
             return Err(Error::damaged(format!("no object at byte {offset}")));
         };
         let d = match l.value(0)? {
-            Value::Keyword(word) if word == b"endobj" => return Ok((Value::Null, n)),
+            Value::Keyword(word) if word == b"endobj" => return Ok((Value::Null, n, generation)),
             Value::Keyword(_) => return Err(syntax(format_args!("object {n}"))),
             Value::Dict(d) => d,
-            v => return Ok((v, n)),
+            v => return Ok((v, n, generation)),
         };
         l.skip_space();
         if !l.has("stream") {
-            return Ok((Value::Dict(d), n));
+            return Ok((Value::Dict(d), n, generation));
         }
+        let stream = |d, range| {
+            let packed = Packed {
+                range,
+                sealed: None,
+            };
+            Ok((Value::Stream(d, packed), n, generation))
+        };
         if !l.has("\r\n") && !l.has("\n") {
             l.has("\r");
         }
@@ -417,7 +594,7 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
             l.skip_space();
             if l.has("endstream") {
                 *data = size;
-                return Ok((Value::Stream(d, begin..begin + size), n));
+                return stream(d, begin..begin + size);
             }
             l.far = l.far.max(l.pos); // perhaps a long comment
             l.pos = begin;
@@ -437,7 +614,7 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
             }
         };
         l.pos += size;
-        Ok((Value::Stream(d, begin..begin + size), n))
+        stream(d, begin..begin + size)
     }
 
     /// The length of a stream. It does not use `resolve`, because the length may refer to the stream itself.
@@ -467,21 +644,9 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
     }
 
     /// `unpack` for the streams that tell where the objects are. Their filters must not refer to objects.
-    fn unpack_direct(&self, d: &Dict, range: &Range<usize>) -> Result<Vec<u8>, Error> {
-        fn refers(v: &Value) -> bool {
-            match v {
-                Value::SrcRef(_) => true,
-                Value::Array(list) => list.iter().any(refers),
-                Value::Dict(d) => d.values().any(refers),
-                _ => false,
-            }
-        }
-        if refers(get(d, "Filter")) || refers(get(d, "DecodeParms")) {
-            return Err(Error::damaged(
-                "the filter of an object stream is a reference",
-            ));
-        }
-        self.unpack(d, self.bytes(range))
+    fn unpack_direct(&self, d: &Dict, packed: &Packed) -> Result<Vec<u8>, Error> {
+        check_direct(d)?;
+        self.unpack(d, &self.bytes(packed))
     }
 
     /// Reads an object by its number. An object that is not in the file is null.
@@ -533,10 +698,13 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
         let Some(Place::At(offset)) = self.xref.get(&n) else {
             return Err(none());
         };
-        let Value::Stream(d, range) = self.object_at(*offset)?.0 else {
+        let before = self.in_group.replace(true);
+        let object = self.object_at(*offset);
+        self.in_group.set(before);
+        let Value::Stream(d, packed) = object?.0 else {
             return Err(none());
         };
-        let data = self.unpack_direct(&d, &range)?;
+        let data = self.unpack_direct(&d, &packed)?;
         if unpacked + data.len() > MAX_UNPACKED {
             return Err(Error::too_large("the object streams are too large"));
         }
@@ -592,6 +760,17 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
         Err(Error::damaged("references go in a circle"))
     }
 
+    /// `resolve` also for what is in dictionaries, some levels deep.
+    fn resolve_all(&self, v: &Value, levels: usize) -> Result<Value, Error> {
+        let mut v = self.resolve(v)?.into_owned();
+        if let (Value::Dict(d), 1..) = (&mut v, levels) {
+            for v in d.values_mut() {
+                *v = self.resolve_all(v, levels - 1)?;
+            }
+        }
+        Ok(v)
+    }
+
     /// The dictionary `v`, or nothing when it is null.
     pub fn dict(&self, v: &Value) -> Result<Option<Dict>, Error> {
         match self.resolve(v)?.into_owned() {
@@ -609,6 +788,53 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
             v if *v == Value::Null => Cow::Borrowed(&[]),
             v => Cow::Owned(vec![v.into_owned()]),
         })
+    }
+
+    /// Reads the streams of a page. It may use one many times: that one is read once.
+    pub fn contents(&self, v: &Value) -> Result<Contents, Error> {
+        let (mut read, mut streams) = (HashMap::new(), Vec::new());
+        for v in self.list(v)?.iter() {
+            let mut at = None;
+            read.insert(at, v.clone());
+            for _ in 0..32 {
+                let Some(Value::SrcRef(n)) = read.get(&at) else {
+                    break;
+                };
+                let n = *n;
+                at = Some(n);
+                if let Entry::Vacant(place) = read.entry(at) {
+                    place.insert(self.object(n)?);
+                }
+            }
+            match read.get(&at) {
+                Some(Value::Stream(..)) => streams.push(at),
+                Some(Value::SrcRef(_)) => {
+                    return Err(Error::damaged("references go in a circle"));
+                }
+                _ => {}
+            }
+        }
+        Ok(Contents { read, streams })
+    }
+
+    /// Unpacks the streams of a page, each once, and puts a line feed after each.
+    pub fn join(&self, contents: &Contents) -> Result<Vec<u8>, Error> {
+        let (mut all, mut unpacked) = (Vec::new(), HashMap::new());
+        for n in &contents.streams {
+            let data = match (unpacked.entry(n), contents.read.get(n)) {
+                (Entry::Occupied(known), _) => known.into_mut(),
+                (Entry::Vacant(place), Some(Value::Stream(d, packed))) => {
+                    place.insert(self.unpack(d, &self.bytes(packed))?)
+                }
+                _ => continue,
+            };
+            if all.len() + data.len() > MAX_UNPACKED {
+                return Err(Error::too_large("the content of a page is too large"));
+            }
+            all.extend_from_slice(data);
+            all.push(b'\n');
+        }
+        Ok(all)
     }
 
     /// Collects the pages with what they inherit.
@@ -631,7 +857,8 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
         let [resources, media, crop, rotate] = attrs;
         let media = self.rect(media)?.unwrap_or([0.0, 0.0, 612.0, 792.0]);
         let mut rect = media;
-        if let Some(crop) = self.rect(crop)? {
+        let crop = self.rect(crop)?;
+        if let Some(crop) = crop {
             // the part of the page that a viewer shows
             let [l, b, r, t] = crop;
             let shown = [
@@ -649,6 +876,9 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
             _ => 0,
         };
         Ok(SourcePage {
+            number: None,
+            media,
+            crop,
             contents: get(node, "Contents").clone(),
             resources: resources.clone(),
             group: get(node, "Group").clone(),
@@ -657,7 +887,7 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
         })
     }
 
-    fn rect(&self, v: &Value) -> Result<Option<[f64; 4]>, Error> {
+    pub fn rect(&self, v: &Value) -> Result<Option<[f64; 4]>, Error> {
         if *self.resolve(v)? == Value::Null {
             return Ok(None);
         }
@@ -679,6 +909,53 @@ impl<S: Deref<Target = SourceData>> Reading<S> {
             return Err(Error::damaged("a page has no size"));
         }
         Ok(Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]))
+    }
+}
+
+/// The filters of a stream that tells where objects are must not refer to objects.
+fn check_direct(d: &Dict) -> Result<(), Error> {
+    fn refers(v: &Value) -> bool {
+        match v {
+            Value::SrcRef(_) => true,
+            Value::Array(list) => list.iter().any(refers),
+            Value::Dict(d) => d.values().any(refers),
+            _ => false,
+        }
+    }
+    if refers(get(d, "Filter")) || refers(get(d, "DecodeParms")) {
+        return Err(Error::damaged(
+            "the filter of an object stream is a reference",
+        ));
+    }
+    Ok(())
+}
+
+/// Reports a stream whose first filter is Crypt.
+fn first_is_crypt(filter: &Value) -> bool {
+    let first = match filter {
+        Value::Array(list) => list.first(),
+        v => Some(v),
+    };
+    matches!(first, Some(Value::Name(n)) if n == b"Crypt")
+}
+
+/// The streams of a page.
+pub(crate) struct Contents {
+    /// What was read, by the number of the object. None is an entry of the list itself.
+    read: HashMap<Option<i64>, Value>,
+    streams: Vec<Option<i64>>,
+}
+
+impl Contents {
+    /// The stream, when there is only one.
+    pub fn single(&self) -> Option<(&Dict, &Packed)> {
+        match self.streams.as_slice() {
+            [n] => match self.read.get(n) {
+                Some(Value::Stream(d, packed)) => Some((d, packed)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
@@ -730,8 +1007,11 @@ impl<S: Deref<Target = SourceData>> Walk<'_, S> {
         let kids = match get(&node, "Kids") {
             Value::Null => {
                 let page = self.s.read_page(&node, &attrs);
-                let page =
+                let mut page =
                     page.map_err(|e| e.within(format_args!("page {}", self.pages.len() + 1)))?;
+                if let Value::SrcRef(n) = v {
+                    page.number = Some(*n);
+                }
                 self.pages.push(page);
                 return Ok(());
             }
