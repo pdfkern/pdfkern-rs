@@ -252,8 +252,9 @@ impl Document {
 
     /// Writes the document to a file. The document goes into a temporary file in the same folder, which then takes the
     /// name, so that after an error a file that was there before stays as it is. The new file has the permissions of the
-    /// old one, but its owner is the user of the program, and other hard links keep the old content. A target that is not
-    /// a regular file, and a file in a folder where no file can be made, is written directly.
+    /// old one, but not its owner and group, and other hard links keep the old content. A target that is not a regular
+    /// file, and a file in a folder where no file can be made, is written directly. Saving fails, and keeps the old file,
+    /// for a file of another user in a sticky folder and for a file that is a mount point of its own.
     ///
     /// See [`output`](Self::output).
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
@@ -263,21 +264,18 @@ impl Document {
         }
         let path = path.as_ref();
         let at = |e: io::Error| Error::from(e).within(path.display());
-        let (mut file, names) = create_output(path).map_err(at)?;
+        let (file, names) = create_output(path).map_err(at)?;
         let Some((temp, to)) = names else {
             return self.output(file);
         };
-        // A drop loses the error that the system gives only when it writes to the disk.
-        let written = self
-            .output(&mut file)
-            .and_then(|()| file.sync_all().map_err(at));
+        let temp = Temp(temp);
+        let mut file = file; // declared after the guard, so that it closes first
+        self.output(&mut file)?;
+        // Without this a power cut after the rename can leave an empty file, and a drop loses an error that the system
+        // gives only when it writes to the disk.
+        ignore_unsupported(file.sync_all()).map_err(at)?;
         drop(file); // Windows renames only a closed file
-        let saved = written.and_then(|()| std::fs::rename(&temp, &to).map_err(at));
-        if saved.is_err() {
-            // The first error says more than one of the removal.
-            let _ = std::fs::remove_file(&temp);
-        }
-        saved
+        std::fs::rename(&temp.0, &to).map_err(at)
     }
 
     /// The document as bytes. See [`output`](Self::output).
@@ -317,6 +315,30 @@ impl Document {
         }
         drop(w);
         written.inspect_err(|e| self.set_error(e.clone()))
+    }
+}
+
+/// The temporary file of [`Document::save`], which goes away with this also after a panic.
+struct Temp(PathBuf);
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        // Nothing is there after the rename, and after an error that one says more than this.
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Drops the error of a file system that cannot do what was asked, such as a sync on some network shares.
+fn ignore_unsupported(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        // macOS says ENOTSUP, which is not of the kind `Unsupported` on all versions of Rust.
+        Err(e)
+            if e.kind() == io::ErrorKind::Unsupported
+                || cfg!(target_vendor = "apple") && e.raw_os_error() == Some(45) =>
+        {
+            Ok(())
+        }
+        result => result,
     }
 }
 
@@ -502,7 +524,7 @@ fn pdf_date(t: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::pdf_date;
+    use super::*;
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
@@ -524,5 +546,28 @@ mod tests {
             pdf_date(UNIX_EPOCH - Duration::from_secs(60)),
             "D:19691231235900Z"
         );
+    }
+
+    #[test]
+    fn only_an_unsupported_sync_is_ignored() {
+        let sync = |e: io::Error| ignore_unsupported(Err(e)).is_ok();
+        assert!(sync(io::ErrorKind::Unsupported.into()));
+        assert_eq!(
+            sync(io::Error::from_raw_os_error(45)),
+            cfg!(target_vendor = "apple")
+        );
+        assert!(!sync(io::ErrorKind::StorageFull.into()));
+    }
+
+    #[test]
+    fn the_temporary_file_goes_after_a_panic() {
+        let path = std::env::temp_dir().join(format!("pdfkern-{}-panic", std::process::id()));
+        assert!(File::create(&path).is_ok());
+        let unwound = std::panic::catch_unwind(|| {
+            let _temp = Temp(path.clone());
+            std::panic::resume_unwind(Box::new(()));
+        });
+        assert!(unwound.is_err());
+        assert!(!path.exists());
     }
 }
