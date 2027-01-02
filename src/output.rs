@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -247,15 +250,34 @@ impl Document {
         self.closed = true;
     }
 
-    /// Writes the document to a file. See [`output`](Self::output).
+    /// Writes the document to a file. The document goes into a temporary file in the same folder, which then takes the
+    /// name, so that after an error a file that was there before stays as it is. The new file has the permissions of the
+    /// old one, but its owner is the user of the program, and other hard links keep the old content. A target that is not
+    /// a regular file, and a file in a folder where no file can be made, is written directly.
+    ///
+    /// See [`output`](Self::output).
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
         self.close();
         if let Some(e) = &self.error {
             return Err(e.clone());
         }
         let path = path.as_ref();
-        let file = std::fs::File::create(path);
-        self.output(file.map_err(|e| Error::from(e).within(path.display()))?)
+        let at = |e: io::Error| Error::from(e).within(path.display());
+        let (mut file, names) = create_output(path).map_err(at)?;
+        let Some((temp, to)) = names else {
+            return self.output(file);
+        };
+        // A drop loses the error that the system gives only when it writes to the disk.
+        let written = self
+            .output(&mut file)
+            .and_then(|()| file.sync_all().map_err(at));
+        drop(file); // Windows renames only a closed file
+        let saved = written.and_then(|()| std::fs::rename(&temp, &to).map_err(at));
+        if saved.is_err() {
+            // The first error says more than one of the removal.
+            let _ = std::fs::remove_file(&temp);
+        }
+        saved
     }
 
     /// The document as bytes. See [`output`](Self::output).
@@ -296,6 +318,61 @@ impl Document {
         drop(w);
         written.inspect_err(|e| self.set_error(e.clone()))
     }
+}
+
+/// Opens the file that [`Document::save`] writes. When that is a temporary file, it comes with its name and the one that
+/// it gets at the end; else `path` itself is open.
+fn create_output(path: &Path) -> io::Result<(File, Option<(PathBuf, PathBuf)>)> {
+    let mut old = None;
+    let to = match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => {
+            File::options().write(true).open(path)?; // a file that may not be written is not replaced
+            old = Some(m.permissions());
+            std::fs::canonicalize(path).ok()
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.as_os_str().is_empty() => {
+            // not a link to a file that is not there
+            std::fs::symlink_metadata(path)
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                .then(|| path.to_path_buf())
+        }
+        _ => None,
+    };
+    if let Some(to) = to.filter(|to| to.file_name().is_some()) {
+        let random = getrandom::u64().map_err(|e| io::Error::other(e.to_string()))?;
+        let temp = to.with_file_name(format!(".pdfkern-{random:016x}"));
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(p) = &mut old {
+            p.set_mode(p.mode() & 0o777);
+            options.mode(p.mode());
+        }
+        match options.open(&temp) {
+            Ok(file) => {
+                if let Some(p) = old {
+                    // The umask took bits away; a file system without permissions refuses.
+                    let _ = file.set_permissions(p);
+                }
+                return Ok((file, Some((temp, to))));
+            }
+            // Only these errors allow to write the old file itself: after another one, such as a full disk, it must
+            // stay. /dev/fd on macOS gives "not found".
+            Err(e)
+                if old.is_none()
+                    || !matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::NotFound
+                            | io::ErrorKind::ReadOnlyFilesystem
+                    ) =>
+            {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+    }
+    Ok((File::create(path)?, None))
 }
 
 impl Writer<'_> {
